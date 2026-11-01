@@ -104,7 +104,8 @@ impl ConsensusP2pNode {
 
     pub fn propose_block(&mut self) -> Result<ConsensusEvent, String> {
         let mut candidate = self.ledger.clone();
-        let block = candidate.mine_block()?;
+        let mut block = candidate.mine_block()?;
+        self.ledger.sign_block(&mut block, &self.identity)?;
         let message = serde_json::to_value(ConsensusMessage::Block(block.clone()))
             .map_err(|error| format!("could not encode block message: {error}"))?;
         let announce_result = self.network.broadcast(message);
@@ -316,6 +317,7 @@ mod tests {
             ledger.import_wallet(validator).unwrap();
             ledger.stake(&validator.address, *stake).unwrap();
         }
+        ledger.set_stake_amount("henry", 0).unwrap();
         let identity = Wallet::new("non-validator-node");
         let node = ConsensusP2pNode::bind(
             "127.0.0.1:0".parse().unwrap(),
@@ -328,9 +330,15 @@ mod tests {
         (node, validators)
     }
 
-    fn candidate_block(ledger: &Ledger) -> Block {
+    fn candidate_block(ledger: &Ledger, validators: &[Wallet]) -> Block {
         let mut candidate = ledger.clone();
-        candidate.mine_block().unwrap()
+        let mut block = candidate.mine_block().unwrap();
+        let proposer = validators
+            .iter()
+            .find(|validator| validator.address == block.validator)
+            .unwrap();
+        ledger.sign_block(&mut block, proposer).unwrap();
+        block
     }
 
     #[test]
@@ -343,6 +351,7 @@ mod tests {
         ledger.import_wallet(&validator_b).unwrap();
         ledger.stake(&validator_a.address, 7000).unwrap();
         ledger.stake(&validator_b.address, 3000).unwrap();
+        ledger.set_stake_amount("henry", 0).unwrap();
         let mut node_a = ConsensusP2pNode::bind(
             "127.0.0.1:0".parse().unwrap(),
             validator_a.clone(),
@@ -360,6 +369,11 @@ mod tests {
         )
         .unwrap();
         node_a.discover(&[node_b.local_addr()]).unwrap();
+        node_b.discover(&[node_a.local_addr()]).unwrap();
+        let selected_proposer = ledger.clone().mine_block().unwrap().validator;
+        if selected_proposer == validator_b.address {
+            std::mem::swap(&mut node_a, &mut node_b);
+        }
 
         assert!(matches!(
             node_a.propose_block().unwrap(),
@@ -395,8 +409,8 @@ mod tests {
 
     #[test]
     fn valid_block_stays_pending_until_finality() {
-        let (mut node, _) = fixture(&[70, 30]);
-        let block = candidate_block(node.ledger());
+        let (mut node, validators) = fixture(&[70, 30]);
+        let block = candidate_block(node.ledger(), &validators);
         let block_hash = block.hash.clone();
 
         assert_eq!(
@@ -412,8 +426,8 @@ mod tests {
 
     #[test]
     fn invalid_block_is_rejected_without_mutating_node_state() {
-        let (mut node, _) = fixture(&[70, 30]);
-        let mut block = candidate_block(node.ledger());
+        let (mut node, validators) = fixture(&[70, 30]);
+        let mut block = candidate_block(node.ledger(), &validators);
         block.hash.push('x');
 
         assert!(node.accept_block(block).is_err());
@@ -423,8 +437,8 @@ mod tests {
 
     #[test]
     fn rejects_block_that_skips_the_next_height() {
-        let (mut node, _) = fixture(&[70, 30]);
-        let mut block = candidate_block(node.ledger());
+        let (mut node, validators) = fixture(&[70, 30]);
+        let mut block = candidate_block(node.ledger(), &validators);
         block.index = 2;
 
         assert!(node.accept_block(block).is_err());
@@ -447,7 +461,7 @@ mod tests {
     #[test]
     fn rejects_forged_vote_for_pending_block() {
         let (mut node, validators) = fixture(&[70, 30]);
-        let block = candidate_block(node.ledger());
+        let block = candidate_block(node.ledger(), &validators);
         node.accept_block(block.clone()).unwrap();
         let mut vote = node
             .consensus()
@@ -463,7 +477,7 @@ mod tests {
     #[test]
     fn valid_quorum_vote_finalizes_pending_block_and_syncs_stake() {
         let (mut node, validators) = fixture(&[7000, 3000]);
-        let block = candidate_block(node.ledger());
+        let block = candidate_block(node.ledger(), &validators);
         let block_hash = block.hash.clone();
         node.accept_block(block).unwrap();
         let vote = node
@@ -486,7 +500,7 @@ mod tests {
     #[test]
     fn invalid_finality_certificate_does_not_apply_pending_block() {
         let (mut node, validators) = fixture(&[7000, 3000]);
-        let block = candidate_block(node.ledger());
+        let block = candidate_block(node.ledger(), &validators);
         let block_hash = block.hash.clone();
         node.accept_block(block).unwrap();
         let mut candidate = node.consensus().clone();

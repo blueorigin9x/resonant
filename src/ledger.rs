@@ -1,4 +1,8 @@
 use crate::wallet::Wallet;
+use crate::shielded::{
+    create_shielded_transfer_transaction, shielded_transaction_hash, OrchardPoolState,
+    OrchardWallet, ShieldedDeposit,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -32,12 +36,20 @@ pub struct Block {
     pub timestamp: i64,
     pub prev_hash: String,
     pub transactions: Vec<Transaction>,
+    #[serde(default)]
+    pub shielded_transactions: Vec<Vec<u8>>,
+    #[serde(default)]
+    pub shielded_deposits: Vec<ShieldedDeposit>,
     pub merkle_root: String,
     pub hash: String,
     #[serde(default = "genesis_validator")]
     pub validator: String,
     #[serde(default)]
     pub stake_snapshot: Vec<(String, u64)>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub proposer_public_key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub proposer_signature: String,
 }
 
 fn genesis_validator() -> String {
@@ -50,7 +62,9 @@ impl Block {
     pub fn genesis() -> Self {
         let timestamp = GENESIS_TIMESTAMP;
         let prev_hash = "GENESIS".to_string();
-        let hash = blake3::hash(format!("{}:{}:genesis", timestamp, prev_hash).as_bytes())
+        let hash = blake3::hash(
+            format!("resonant/orchard-v1:{}:{}:genesis", timestamp, prev_hash).as_bytes(),
+        )
             .to_hex()
             .to_string();
         Self {
@@ -58,10 +72,14 @@ impl Block {
             timestamp,
             prev_hash,
             transactions: Vec::new(),
+            shielded_transactions: Vec::new(),
+            shielded_deposits: Vec::new(),
             merkle_root: "0x0".to_string(),
             hash,
             validator: genesis_validator(),
             stake_snapshot: Vec::new(),
+            proposer_public_key: String::new(),
+            proposer_signature: String::new(),
         }
     }
 }
@@ -80,6 +98,12 @@ pub struct Ledger {
     #[serde(default = "genesis_stakes")]
     stakes: HashMap<String, u64>,
     pub pending: Vec<Transaction>,
+    #[serde(default)]
+    pending_shielded: Vec<Vec<u8>>,
+    #[serde(default)]
+    pending_shielded_deposits: Vec<ShieldedDeposit>,
+    #[serde(default)]
+    shielded_pool: OrchardPoolState,
     chain: Vec<Block>,
     nonce: u64,
 }
@@ -97,6 +121,9 @@ impl Ledger {
             balances,
             stakes: genesis_stakes(),
             pending: Vec::new(),
+            pending_shielded: Vec::new(),
+            pending_shielded_deposits: Vec::new(),
+            shielded_pool: OrchardPoolState::new(),
             chain: vec![Block::genesis()],
             nonce: 0,
         }
@@ -129,9 +156,143 @@ impl Ledger {
 
     pub fn validate_block_for_consensus(&self, block: &Block) -> Result<(), String> {
         self.validate_block(block)?;
+        if Wallet::address_for_public_key(&block.proposer_public_key)
+            .map_err(|error| format!("invalid block proposer public key: {error}"))?
+            != block.validator
+            || !Wallet::verify(
+                &block.proposer_public_key,
+                &block_proposal_signing_message(block),
+                &block.proposer_signature,
+            )
+        {
+            return Err("invalid block proposer signature".to_string());
+        }
         for transaction in &block.transactions {
             validate_transaction_authorization(transaction)?;
         }
+        let mut candidate_pool = self.shielded_pool.clone();
+        for deposit in &block.shielded_deposits {
+            deposit.verify()?;
+            candidate_pool.apply_deposit(deposit)?;
+        }
+        for transaction in &block.shielded_transactions {
+            candidate_pool.apply_transaction(transaction)?;
+        }
+        Ok(())
+    }
+
+    pub fn submit_shielded_transaction(&mut self, transaction: Vec<u8>) -> Result<(), String> {
+        if !self.pending_shielded_deposits.is_empty() {
+            return Err("finish pending shielded deposits before submitting transfers".to_string());
+        }
+        if self.pending_shielded.contains(&transaction) {
+            return Err("shielded transaction is already pending".to_string());
+        }
+        let mut candidate_pool = self.shielded_pool.clone();
+        for pending in &self.pending_shielded {
+            candidate_pool.apply_transaction(pending)?;
+        }
+        candidate_pool.apply_transaction(&transaction)?;
+        self.pending_shielded.push(transaction);
+        Ok(())
+    }
+
+    pub fn create_shielded_transfer(
+        &self,
+        wallet: &OrchardWallet,
+        recipient_address: &str,
+        amount: u64,
+    ) -> Result<Vec<u8>, String> {
+        let transactions: Vec<_> = self
+            .chain
+            .iter()
+            .skip(1)
+            .flat_map(|block| {
+                block
+                    .shielded_deposits
+                    .iter()
+                    .map(ShieldedDeposit::transaction)
+                    .chain(block.shielded_transactions.iter().map(Vec::as_slice))
+            })
+            .collect();
+        create_shielded_transfer_transaction(
+            wallet,
+            &self.shielded_pool,
+            &transactions,
+            recipient_address,
+            amount,
+        )
+    }
+
+    pub fn submit_shielded_deposit(&mut self, deposit: ShieldedDeposit) -> Result<(), String> {
+        if !self.pending_shielded.is_empty() {
+            return Err("finish pending shielded transfers before submitting deposits".to_string());
+        }
+        deposit.verify()?;
+        if self
+            .pending_shielded_deposits
+            .iter()
+            .any(|pending| pending.id() == deposit.id())
+        {
+            return Err("shielded deposit is already pending".to_string());
+        }
+        let sender = deposit.sender();
+        let cost = deposit
+            .amount()
+            .checked_add(1)
+            .ok_or_else(|| "shielded deposit amount plus fee overflows".to_string())?;
+        let pending_cost = self
+            .pending
+            .iter()
+            .filter(|tx| tx.sender == sender)
+            .try_fold(0u64, |sum, tx| sum.checked_add(tx.amount)?.checked_add(tx.fee))
+            .ok_or_else(|| "pending transaction costs overflow".to_string())?;
+        let pending_deposit_cost = self
+            .pending_shielded_deposits
+            .iter()
+            .filter(|pending| pending.sender() == sender)
+            .try_fold(0u64, |sum, pending| {
+                sum.checked_add(pending.amount().checked_add(1)?)
+            })
+            .ok_or_else(|| "pending shielded deposit costs overflow".to_string())?;
+        let required = pending_cost
+            .checked_add(pending_deposit_cost)
+            .and_then(|reserved| reserved.checked_add(cost))
+            .ok_or_else(|| "pending costs overflow".to_string())?;
+        if self
+            .balance_of(sender)
+            .saturating_sub(self.stake_of(sender))
+            < required
+        {
+            return Err("insufficient transparent balance for shielded deposit".to_string());
+        }
+
+        let mut candidate_pool = self.shielded_pool.clone();
+        for pending in &self.pending_shielded_deposits {
+            candidate_pool.apply_deposit(pending)?;
+        }
+        candidate_pool.apply_deposit(&deposit)?;
+        self.pending_shielded_deposits.push(deposit);
+        Ok(())
+    }
+
+    pub fn shielded_root(&self) -> Result<[u8; 32], String> {
+        self.shielded_pool.root()
+    }
+
+    pub fn pending_shielded_count(&self) -> usize {
+        self.pending_shielded.len() + self.pending_shielded_deposits.len()
+    }
+
+    pub fn sign_block(&self, block: &mut Block, wallet: &Wallet) -> Result<(), String> {
+        self.validate_block(block)?;
+        if block.validator != wallet.address
+            || Wallet::address_for_public_key(&wallet.public_key)? != wallet.address
+        {
+            return Err("wallet is not the selected block proposer".to_string());
+        }
+        block.proposer_public_key = wallet.public_key.clone();
+        block.proposer_signature = wallet.sign(&block_proposal_signing_message(block))?;
         Ok(())
     }
 
@@ -215,7 +376,13 @@ impl Ledger {
 
         let genesis = &self.chain[0];
         let expected_genesis_hash =
-            blake3::hash(format!("{}:{}:genesis", genesis.timestamp, genesis.prev_hash).as_bytes())
+            blake3::hash(
+                format!(
+                    "resonant/orchard-v1:{}:{}:genesis",
+                    genesis.timestamp, genesis.prev_hash
+                )
+                .as_bytes(),
+            )
                 .to_hex()
                 .to_string();
         if genesis.validator != "GENESIS"
@@ -245,7 +412,22 @@ impl Ledger {
                     return Err(format!("incorrect proposer for block {index}"));
                 }
                 let tx_hashes: Vec<_> = block.transactions.iter().map(Transaction::hash).collect();
-                if compute_merkle_root(&tx_hashes) != block.merkle_root
+                let shielded_hashes: Vec<_> = block
+                    .shielded_transactions
+                    .iter()
+                    .map(|transaction| shielded_transaction_hash(transaction))
+                    .collect();
+                let deposit_hashes: Vec<_> = block
+                    .shielded_deposits
+                    .iter()
+                    .map(ShieldedDeposit::commitment_hash)
+                    .collect();
+                let leaves: Vec<_> = tx_hashes
+                    .into_iter()
+                    .chain(shielded_hashes)
+                    .chain(deposit_hashes)
+                    .collect();
+                if compute_merkle_root(&leaves) != block.merkle_root
                     || compute_pos_block_hash(block) != block.hash
                 {
                     return Err(format!("invalid block commitment at index {index}"));
@@ -263,6 +445,7 @@ impl Ledger {
         let mut pending_income = HashMap::<&str, u64>::new();
         let mut nonces = HashSet::new();
         let mut transaction_ids = HashSet::new();
+        let mut shielded_transaction_ids = HashSet::new();
         for block in &self.chain {
             for tx in &block.transactions {
                 if tx.nonce == 0
@@ -276,6 +459,17 @@ impl Ledger {
                     ));
                 }
                 validate_transaction_integrity(tx)?;
+            }
+            for transaction in &block.shielded_transactions {
+                if !shielded_transaction_ids.insert(shielded_transaction_hash(transaction)) {
+                    return Err("duplicate shielded transaction in chain".to_string());
+                }
+            }
+            for deposit in &block.shielded_deposits {
+                deposit.verify()?;
+                if !shielded_transaction_ids.insert(deposit.id()) {
+                    return Err("duplicate shielded transaction in chain".to_string());
+                }
             }
         }
 
@@ -314,6 +508,28 @@ impl Ledger {
                 .ok_or_else(|| format!("pending income overflows for {}", tx.recipient))?;
         }
 
+        let mut pending_shielded_ids = HashSet::new();
+        for deposit in &self.pending_shielded_deposits {
+            deposit.verify()?;
+            let transaction_id = deposit.id();
+            if shielded_transaction_ids.contains(&transaction_id)
+                || !pending_shielded_ids.insert(transaction_id)
+            {
+                return Err("duplicate shielded transaction in pending pool".to_string());
+            }
+            if !self.balances.contains_key(deposit.sender()) {
+                return Err("unknown transparent account for shielded deposit".to_string());
+            }
+            let cost = deposit
+                .amount()
+                .checked_add(1)
+                .ok_or_else(|| "shielded deposit amount plus fee overflows".to_string())?;
+            let reserved = pending_costs.entry(deposit.sender()).or_default();
+            *reserved = reserved
+                .checked_add(cost)
+                .ok_or_else(|| "pending deposit costs overflow".to_string())?;
+        }
+
         for (sender, cost) in pending_costs {
             if self
                 .balance_of(sender)
@@ -327,6 +543,32 @@ impl Ledger {
             self.balance_of(recipient)
                 .checked_add(amount)
                 .ok_or_else(|| format!("pending transactions overflow {recipient}"))?;
+        }
+
+        let mut replayed_pool = OrchardPoolState::new();
+        for block in self.chain.iter().skip(1) {
+            for deposit in &block.shielded_deposits {
+                replayed_pool.apply_deposit(deposit)?;
+            }
+            for transaction in &block.shielded_transactions {
+                replayed_pool.apply_transaction(transaction)?;
+            }
+        }
+        if replayed_pool != self.shielded_pool {
+            return Err("persisted Orchard pool state does not match block history".to_string());
+        }
+        let mut pending_pool = replayed_pool;
+        for deposit in &self.pending_shielded_deposits {
+            pending_pool.apply_deposit(deposit)?;
+        }
+        for transaction in &self.pending_shielded {
+            let transaction_id = shielded_transaction_hash(transaction);
+            if shielded_transaction_ids.contains(&transaction_id)
+                || !pending_shielded_ids.insert(transaction_id)
+            {
+                return Err("duplicate shielded transaction in pending pool".to_string());
+            }
+            pending_pool.apply_transaction(transaction)?;
         }
 
         Ok(())
@@ -438,6 +680,8 @@ impl Ledger {
     pub fn mine_block(&mut self) -> Result<Block, String> {
         self.validate()?;
         let txs = self.pending.clone();
+        let shielded_transactions = self.pending_shielded.clone();
+        let shielded_deposits = self.pending_shielded_deposits.clone();
         let prev_hash = self
             .chain
             .last()
@@ -455,10 +699,22 @@ impl Ledger {
         stake_snapshot.sort_by(|left, right| left.0.cmp(&right.0));
         let validator = select_pos_validator(&prev_hash, index, &stake_snapshot)?;
 
-        let mut tx_hashes = Vec::with_capacity(txs.len());
+        let mut tx_hashes = Vec::with_capacity(
+            txs.len() + shielded_transactions.len() + shielded_deposits.len(),
+        );
         for tx in &txs {
             tx_hashes.push(tx.hash());
         }
+        tx_hashes.extend(
+            shielded_transactions
+                .iter()
+                .map(|transaction| shielded_transaction_hash(transaction)),
+        );
+        tx_hashes.extend(
+            shielded_deposits
+                .iter()
+                .map(ShieldedDeposit::commitment_hash),
+        );
 
         let merkle_root = compute_merkle_root(&tx_hashes);
         let mut block = Block {
@@ -466,10 +722,14 @@ impl Ledger {
             timestamp,
             prev_hash,
             transactions: txs,
+            shielded_transactions,
+            shielded_deposits,
             merkle_root,
             hash: String::new(),
             validator,
             stake_snapshot,
+            proposer_public_key: String::new(),
+            proposer_signature: String::new(),
         };
         block.hash = compute_pos_block_hash(&block);
 
@@ -509,7 +769,22 @@ impl Ledger {
             return Err("block proposer is invalid".to_string());
         }
         let tx_hashes: Vec<_> = block.transactions.iter().map(Transaction::hash).collect();
-        if compute_merkle_root(&tx_hashes) != block.merkle_root
+        let shielded_hashes: Vec<_> = block
+            .shielded_transactions
+            .iter()
+            .map(|transaction| shielded_transaction_hash(transaction))
+            .collect();
+        let deposit_hashes: Vec<_> = block
+            .shielded_deposits
+            .iter()
+            .map(ShieldedDeposit::commitment_hash)
+            .collect();
+        let leaves: Vec<_> = tx_hashes
+            .into_iter()
+            .chain(shielded_hashes)
+            .chain(deposit_hashes)
+            .collect();
+        if compute_merkle_root(&leaves) != block.merkle_root
             || compute_pos_block_hash(block) != block.hash
         {
             return Err("block commitment is invalid".to_string());
@@ -578,7 +853,36 @@ impl Ledger {
             next_nonce = next_nonce.max(tx.nonce);
         }
 
+        for deposit in &block.shielded_deposits {
+            deposit.verify()?;
+            let cost = deposit
+                .amount()
+                .checked_add(1)
+                .ok_or_else(|| "shielded deposit amount plus fee overflows".to_string())?;
+            let sender_balance = next_balances
+                .get_mut(deposit.sender())
+                .ok_or_else(|| "unknown transparent account for shielded deposit".to_string())?;
+            if sender_balance.saturating_sub(candidate.stake_of(deposit.sender())) < cost {
+                return Err("shielded deposit overspends its transparent account".to_string());
+            }
+            *sender_balance = sender_balance
+                .checked_sub(cost)
+                .ok_or_else(|| "shielded deposit overspends its account".to_string())?;
+            candidate.shielded_pool.apply_deposit(deposit)?;
+        }
+
+        for transaction in &block.shielded_transactions {
+            candidate.shielded_pool.apply_transaction(transaction)?;
+        }
+
         let included_ids: HashSet<_> = block.transactions.iter().map(|tx| tx.id.clone()).collect();
+        let included_shielded_ids: HashSet<_> = block
+            .shielded_transactions
+            .iter()
+            .map(|transaction| shielded_transaction_hash(transaction))
+            .collect();
+        let included_deposit_ids: HashSet<_> =
+            block.shielded_deposits.iter().map(ShieldedDeposit::id).collect();
         candidate.balances = next_balances;
         candidate.nonce = next_nonce;
         candidate.chain.push(block);
@@ -591,6 +895,24 @@ impl Ledger {
             if candidate.validate().is_err() {
                 candidate.pending.pop();
             }
+        }
+        let previous_pending_shielded = std::mem::take(&mut candidate.pending_shielded);
+        for transaction in previous_pending_shielded {
+            if included_shielded_ids.contains(&shielded_transaction_hash(&transaction)) {
+                continue;
+            }
+            let mut pending_candidate = candidate.shielded_pool.clone();
+            if pending_candidate.apply_transaction(&transaction).is_ok() {
+                candidate.shielded_pool = pending_candidate;
+                candidate.pending_shielded.push(transaction);
+            }
+        }
+        let previous_pending_deposits = std::mem::take(&mut candidate.pending_shielded_deposits);
+        for deposit in previous_pending_deposits {
+            if included_deposit_ids.contains(&deposit.id()) {
+                continue;
+            }
+            candidate.pending_shielded_deposits.push(deposit);
         }
         candidate.validate()?;
         *self = candidate;
@@ -771,17 +1093,40 @@ fn select_pos_validator(
 
 fn compute_pos_block_hash(block: &Block) -> String {
     let tx_hashes: Vec<_> = block.transactions.iter().map(Transaction::hash).collect();
+    let shielded_hashes: Vec<_> = block
+        .shielded_transactions
+        .iter()
+        .map(|transaction| shielded_transaction_hash(transaction))
+        .collect();
+    let deposit_hashes: Vec<_> = block
+        .shielded_deposits
+        .iter()
+        .map(ShieldedDeposit::commitment_hash)
+        .collect();
     let payload = serde_json::to_vec(&(
         block.index,
         block.timestamp,
         &block.prev_hash,
         &block.merkle_root,
         tx_hashes,
+        shielded_hashes,
+        deposit_hashes,
         &block.validator,
         &block.stake_snapshot,
     ))
     .expect("PoS block serialization is infallible");
     blake3::hash(&payload).to_hex().to_string()
+}
+
+fn block_proposal_signing_message(block: &Block) -> Vec<u8> {
+    serde_json::to_vec(&(
+        "resonant/block-proposal/v1",
+        block.index,
+        &block.hash,
+        &block.validator,
+        &block.proposer_public_key,
+    ))
+    .expect("block proposal signing message serialization is infallible")
 }
 
 fn compute_stealth_commitment(
@@ -928,6 +1273,43 @@ mod tests {
         assert!(ledger.pending.is_empty());
         assert_eq!(ledger.balance_of("alice"), alice_initial - 251);
         assert_eq!(ledger.balance_of("bob"), bob_initial + 250);
+    }
+
+    #[test]
+    fn old_demo_genesis_is_rejected_by_orchard_chain_version() {
+        let mut ledger = Ledger::new();
+        let genesis = &mut ledger.chain[0];
+        genesis.hash = blake3::hash(
+            format!("{}:{}:genesis", genesis.timestamp, genesis.prev_hash).as_bytes(),
+        )
+        .to_hex()
+        .to_string();
+
+        assert!(ledger.validate().unwrap_err().contains("invalid genesis block"));
+    }
+
+    #[test]
+    fn consensus_block_requires_signature_from_selected_proposer() {
+        let validator = Wallet::new("block-proposer");
+        let mut ledger = Ledger::new();
+        ledger.import_wallet(&validator).unwrap();
+        ledger.stake(&validator.address, 100).unwrap();
+        ledger.set_stake_amount("henry", 0).unwrap();
+
+        let mut candidate = ledger.clone();
+        let mut block = candidate.mine_block().unwrap();
+        assert_eq!(block.validator, validator.address);
+        assert!(ledger.validate_block_for_consensus(&block).is_err());
+
+        ledger.sign_block(&mut block, &validator).unwrap();
+        assert!(ledger.validate_block_for_consensus(&block).is_ok());
+
+        let impostor = Wallet::new("wrong-block-proposer");
+        block.proposer_public_key = impostor.public_key.clone();
+        block.proposer_signature = impostor
+            .sign(&block_proposal_signing_message(&block))
+            .unwrap();
+        assert!(ledger.validate_block_for_consensus(&block).is_err());
     }
 
     #[test]

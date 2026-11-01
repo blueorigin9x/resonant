@@ -10,7 +10,14 @@ blake3 = "1.5"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 fs2 = "0.4"
 hex = "0.4"
+incrementalmerkletree = "0.9"
+orchard = "0.16"
+rand = "0.10"
 rand_core = { version = "0.6", features = ["getrandom"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 snow = "0.10"
+transparent = { package = "zcash_transparent", version = "0.11" }
+zcash_primitives = "0.31"
+zcash_protocol = "0.11"
+zip32 = "0.3"

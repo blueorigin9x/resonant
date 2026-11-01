@@ -6,7 +6,7 @@ Resonant v2 là một bản demo blockchain viết bằng Rust với cấu trúc
 - cấu trúc mô-đun: `wallet`, `ledger`, `consensus`, `p2p`, `main`
 - xử lý giao dịch trong bộ nhớ nhanh hơn
 - công cụ benchmark theo lô
-- mô hình giao dịch lấy cảm hứng từ quyền riêng tư, sử dụng cam kết ẩn danh (stealth commitment) và nullifier
+- Orchard shielded pool với note commitments, nullifiers và xác minh proof/signature bằng thư viện Zcash upstream
 - tạo khối dựa trên hash với BLAKE3
 - lựa chọn người đề xuất khối có tính xác định, dựa trên trọng số stake
 - phiếu biểu quyết của validator được ký bằng Ed25519 và chứng chỉ hoàn tất có trọng số stake
@@ -21,9 +21,13 @@ cargo run -- status
 cargo run -- balance alice
 cargo run -- stake alice 10000
 cargo run -- wallet list
-cargo run -- wallet create tester
+cargo run -- wallet create tester tester-wallet.json
 cargo run -- transfer alice bob 250
 cargo run -- transfer-signed node-a.json <RECIPIENT_ADDRESS> 250
+cargo run -- shielded wallet-create recipient-orchard.json
+cargo run -- shielded address recipient-orchard.json
+cargo run -- shielded deposit node-a.json <ORCHARD_ADDRESS> 250
+cargo run -- shielded transfer recipient-orchard.json <NEXT_ORCHARD_ADDRESS> 100
 cargo run -- mine
 cargo run -- pending
 cargo run -- benchmark 20000 2000
@@ -54,6 +58,11 @@ cargo run -- transfer-signed node-a.json <RECIPIENT_ADDRESS> 250
 ```
 
 Lệnh `transfer SENDER RECIPIENT AMOUNT` vẫn dành cho demo cục bộ và tạo giao dịch không có chữ ký mật mã; node đồng thuận P2P sẽ từ chối block chứa các giao dịch đó.
+`wallet create LABEL WALLET_FILE` ghi khóa riêng vào file mới với quyền `0600`; giữ file này an toàn và dùng nó với `transfer-signed`.
+
+`shielded wallet-create FILE` tạo Orchard spending key và địa chỉ nhận dạng hex. File key có quyền `0600` nhưng chưa được mã hóa. `shielded deposit FUNDER_WALLET ORCHARD_ADDRESS AMOUNT` tạo Orchard proof-backed output rồi ký khoản nạp bằng ví transparent. Deposit làm lộ số tiền và địa chỉ nguồn; Orchard recipient được mã hóa trong note. Sau khi deposit được finalize, `shielded transfer ORCHARD_WALLET ORCHARD_ADDRESS AMOUNT` quét note đã finalize, tạo proof/signature và xếp giao dịch private vào pending pool. Proving key được khởi tạo lần đầu khi chạy deposit/transfer, nên thao tác đầu tiên có thể mất vài phút.
+
+Đây là prototype tích hợp Orchard V2 với branch/circuit được ghim cho chain mới: node xác minh proof/signature, theo dõi commitment root/nullifier, và ràng buộc deposit với số dư transparent bị trừ. Deposit amount và transparent source vẫn công khai; transfer Orchard-to-Orchard che địa chỉ nhận và amount. Withdrawal về transparent account, phục hồi ví qua seed, mã hóa key-at-rest, chính sách fee và quản trị proving key chưa được triển khai. Ledger dùng genesis domain mới; state ledger cũ sẽ bị từ chối và cần khởi tạo lại. Dù dùng thư viện Orchard/Zcash upstream, phần consensus, state transition và wallet integration riêng của Resonant chưa được audit độc lập; không dùng với tài sản thật.
 
 Tạo/cấu hình các identity, stake và validator trong cùng một trạng thái khởi tạo; sau đó đồng bộ `.resonant-ledger.json` và `.resonant-consensus.json` đó đến từng máy. Giữ tệp khóa riêng của từng nút trên máy sở hữu nó. Chạy các nút trong những thư mục riêng, ghim public key của peer bằng `--trust`, và chỉ đề xuất block sau khi các peer đã kết nối:
 
@@ -66,7 +75,7 @@ cargo run -- p2p node 0.0.0.0:9001 node-b.json \
 # Khi các peer đã chạy, khởi động lại một nút với --propose-on-start
 ```
 
-Thay các địa chỉ ví dụ bằng địa chỉ có thể truy cập thực tế. `--advertise` là địa chỉ peer thông báo cho các nút khác; cần cấu hình khi bind vào địa chỉ wildcard hoặc khi dùng NAT/port forwarding. `--propose-on-start` tạo và phát một block ứng viên khi nút khởi động. Validator đã đăng ký sẽ tự ký vote cho block hợp lệ; nút xác minh vote/chứng chỉ và chỉ cập nhật sổ cái sau khi có chứng chỉ finality hợp lệ. CLI giữ khóa trạng thái trong suốt thời gian chạy nút. Không dùng lệnh `mine` cục bộ trên các nút mạng; lệnh đó bỏ qua finality P2P.
+Thay các địa chỉ ví dụ bằng địa chỉ có thể truy cập thực tế. `--advertise` là địa chỉ peer thông báo cho các nút khác; cần cấu hình khi bind vào địa chỉ wildcard hoặc khi dùng NAT/port forwarding. `--propose-on-start` tạo và phát một block ứng viên khi identity cục bộ là proposer được chọn cho height kế tiếp. Block đồng thuận phải có chữ ký Ed25519 khớp với proposer đã chọn. Validator đã đăng ký sẽ tự ký vote cho block hợp lệ; nút xác minh vote/chứng chỉ và chỉ cập nhật sổ cái sau khi có chứng chỉ finality hợp lệ. CLI giữ khóa trạng thái trong suốt thời gian chạy nút. Không dùng lệnh `mine` cục bộ trên các nút mạng; lệnh đó bỏ qua finality P2P.
 
 Lớp truyền tải dùng Noise XX (`25519/ChaChaPoly/BLAKE2s`), gắn danh tính Ed25519 vào handshake mới và chỉ chấp nhận peer có public key trong allowlist. Mỗi khung tối đa 64 KiB, hàng đợi nhận tối đa 1.024 thông điệp và danh sách peer tối đa 64 địa chỉ. API `ConsensusP2pNode` xử lý thông điệp block/vote/certificate; API `P2pNode` cấp transport tổng quát. Nút cần cùng trạng thái ledger và tập validator ban đầu để đồng thuận.
 

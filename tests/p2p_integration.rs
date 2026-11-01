@@ -33,18 +33,38 @@ fn consensus_fixture(stakes: &[u64]) -> (Ledger, ConsensusEngine, Vec<Wallet>) {
         ledger.stake(&wallet.address, *stake).unwrap();
         consensus.register_validator(wallet, *stake).unwrap();
     }
+    ledger.set_stake_amount("henry", 0).unwrap();
 
     (ledger, consensus, validators)
 }
 
-fn receive_until_height(node: &mut ConsensusP2pNode, height: u64) {
-    for _ in 0..20 {
-        if node.ledger().height() >= height {
+fn receive_until_converged(
+    first: &mut ConsensusP2pNode,
+    second: &mut ConsensusP2pNode,
+    height: u64,
+) {
+    for _ in 0..80 {
+        if first.ledger().height() >= height && second.ledger().height() >= height {
             return;
         }
-        node.receive(Duration::from_millis(100)).unwrap();
+        if first.ledger().height() < height {
+            first.receive(Duration::from_millis(50)).unwrap();
+        }
+        if second.ledger().height() < height {
+            second.receive(Duration::from_millis(50)).unwrap();
+        }
     }
-    assert_eq!(node.ledger().height(), height);
+    assert_eq!(first.ledger().height(), height);
+    assert_eq!(second.ledger().height(), height);
+}
+
+fn selected_validator_index(ledger: &Ledger, validators: &[Wallet]) -> usize {
+    let mut candidate = ledger.clone();
+    let block = candidate.mine_block().unwrap();
+    validators
+        .iter()
+        .position(|validator| validator.address == block.validator)
+        .unwrap()
 }
 
 fn pending_follower(
@@ -69,8 +89,13 @@ fn pending_follower(
     .unwrap();
     let sender = p2p_node(sender_identity, &[&follower_identity]);
     sender.discover(&[follower.local_addr()]).unwrap();
-    let mut proposer = ledger;
-    let block = proposer.mine_block().unwrap();
+    let mut candidate = ledger.clone();
+    let mut block = candidate.mine_block().unwrap();
+    let proposer = validators
+        .iter()
+        .find(|validator| validator.address == block.validator)
+        .unwrap();
+    ledger.sign_block(&mut block, proposer).unwrap();
     sender
         .send(
             follower.local_addr(),
@@ -373,9 +398,14 @@ fn two_validator_nodes_converge_on_finality() {
     )
     .unwrap();
     node_a.discover(&[node_b.local_addr()]).unwrap();
+    node_b.discover(&[node_a.local_addr()]).unwrap();
 
-    node_a.propose_block().unwrap();
-    receive_until_height(&mut node_b, 1);
+    if selected_validator_index(node_a.ledger(), &validators) == 0 {
+        node_a.propose_block().unwrap();
+    } else {
+        node_b.propose_block().unwrap();
+    }
+    receive_until_converged(&mut node_a, &mut node_b, 1);
 
     assert_eq!(node_a.ledger().height(), node_b.ledger().height());
     assert_eq!(
@@ -404,8 +434,13 @@ fn finalized_block_hash_matches_between_peers() {
     )
     .unwrap();
     proposer.discover(&[follower.local_addr()]).unwrap();
-    proposer.propose_block().unwrap();
-    receive_until_height(&mut follower, 1);
+    follower.discover(&[proposer.local_addr()]).unwrap();
+    if selected_validator_index(proposer.ledger(), &validators) == 1 {
+        follower.propose_block().unwrap();
+    } else {
+        proposer.propose_block().unwrap();
+    }
+    receive_until_converged(&mut proposer, &mut follower, 1);
 
     assert_eq!(
         proposer.ledger().block_hash_at(1),
@@ -453,8 +488,13 @@ fn pending_transfer_is_included_and_balances_converge() {
     )
     .unwrap();
     proposer.discover(&[follower.local_addr()]).unwrap();
-    proposer.propose_block().unwrap();
-    receive_until_height(&mut follower, 1);
+    follower.discover(&[proposer.local_addr()]).unwrap();
+    if selected_validator_index(proposer.ledger(), &validators) == 0 {
+        proposer.propose_block().unwrap();
+    } else {
+        follower.propose_block().unwrap();
+    }
+    receive_until_converged(&mut proposer, &mut follower, 1);
 
     assert_eq!(
         proposer.ledger().balance_of(&sender.address),
@@ -486,11 +526,16 @@ fn sequential_blocks_advance_both_finality_heights() {
     )
     .unwrap();
     proposer.discover(&[follower.local_addr()]).unwrap();
+    follower.discover(&[proposer.local_addr()]).unwrap();
 
-    proposer.propose_block().unwrap();
-    receive_until_height(&mut follower, 1);
-    proposer.propose_block().unwrap();
-    receive_until_height(&mut follower, 2);
+    for height in 1..=2 {
+        if selected_validator_index(proposer.ledger(), &validators) == 0 {
+            proposer.propose_block().unwrap();
+        } else {
+            follower.propose_block().unwrap();
+        }
+        receive_until_converged(&mut proposer, &mut follower, height);
+    }
 
     assert_eq!(proposer.consensus().finalized_height(), 2);
     assert_eq!(follower.consensus().finalized_height(), 2);
@@ -501,7 +546,7 @@ fn sequential_blocks_advance_both_finality_heights() {
 }
 
 #[test]
-fn non_validator_proposal_remains_pending() {
+fn non_validator_cannot_propose_a_block() {
     let (ledger, consensus, _) = consensus_fixture(&[70, 30]);
     let mut node = ConsensusP2pNode::bind(
         "127.0.0.1:0".parse().unwrap(),
@@ -512,10 +557,7 @@ fn non_validator_proposal_remains_pending() {
     )
     .unwrap();
 
-    assert!(matches!(
-        node.propose_block().unwrap(),
-        ConsensusEvent::BlockPending { height: 1, .. }
-    ));
+    assert!(node.propose_block().is_err());
     assert_eq!(node.ledger().height(), 0);
     assert_eq!(node.consensus().finalized_height(), 0);
 }
@@ -629,9 +671,10 @@ fn follower_rejects_unknown_consensus_message_type() {
 #[test]
 fn consensus_ledger_and_registry_stake_are_synchronized_after_finality() {
     let (ledger, consensus, validators) = consensus_fixture(&[70, 30]);
+    let proposer_index = selected_validator_index(&ledger, &validators);
     let mut node = ConsensusP2pNode::bind(
         "127.0.0.1:0".parse().unwrap(),
-        validators[0].clone(),
+        validators[proposer_index].clone(),
         [],
         ledger,
         consensus,

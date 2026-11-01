@@ -36,9 +36,14 @@ fn apply_signed_transfer(ledger: &mut Ledger, owner: &Wallet, amount: u64) -> Bl
     ledger
         .transfer_signed(owner, "bob", amount)
         .expect("owner-authorized transfer should be accepted");
-    ledger
+    let mut candidate = ledger.clone();
+    let mut block = candidate
         .mine_block()
-        .expect("signed transfer should be mineable")
+        .expect("signed transfer should be mineable");
+    ledger
+        .sign_block(&mut block, owner)
+        .expect("selected owner should sign the block");
+    block
 }
 
 fn send_block(sender: &P2pNode, recipient: &ConsensusP2pNode, block: &Block) {
@@ -107,6 +112,8 @@ fn signed_transaction_can_be_applied_to_an_independent_replica() {
     let owner = Wallet::new("replicated-owner");
     let mut source = Ledger::new();
     source.import_wallet(&owner).unwrap();
+    source.stake(&owner.address, 100).unwrap();
+    source.set_stake_amount("henry", 0).unwrap();
     let replica = source.clone();
     let initial_balance = source.balance_of("bob");
     let block = apply_signed_transfer(&mut source, &owner, 55);
@@ -124,6 +131,8 @@ fn replica_missing_signer_account_rejects_signed_block() {
     let owner = Wallet::new("missing-replica-owner");
     let mut source = Ledger::new();
     source.import_wallet(&owner).unwrap();
+    source.stake(&owner.address, 100).unwrap();
+    source.set_stake_amount("henry", 0).unwrap();
     let block = apply_signed_transfer(&mut source, &owner, 5);
     let mut receiver = Ledger::new();
 

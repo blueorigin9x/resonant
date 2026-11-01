@@ -31,8 +31,17 @@ fn one_validator_fixture(label: &str) -> (Ledger, ConsensusEngine, Wallet) {
     (ledger, consensus, validator)
 }
 
-fn empty_block(ledger: &Ledger) -> Block {
-    ledger.clone().mine_block().unwrap()
+fn configure_proposer(ledger: &mut Ledger, proposer: &Wallet) {
+    ledger.import_wallet(proposer).unwrap();
+    ledger.stake(&proposer.address, 100).unwrap();
+    ledger.set_stake_amount("henry", 0).unwrap();
+}
+
+fn signed_block(ledger: &Ledger, proposer: &Wallet) -> Block {
+    let mut candidate = ledger.clone();
+    let mut block = candidate.mine_block().unwrap();
+    ledger.sign_block(&mut block, proposer).unwrap();
+    block
 }
 
 #[test]
@@ -118,15 +127,18 @@ fn incoming_funds_can_be_spent_after_block_application() {
     let mut source = Ledger::new();
     let sender = Wallet::new("settled-sender");
     let recipient = Wallet::new("settled-recipient");
+    let proposer = Wallet::new("settled-proposer");
     source.import_wallet(&sender).unwrap();
     source.import_wallet(&recipient).unwrap();
+    configure_proposer(&mut source, &proposer);
     source
         .transfer_signed(&sender, &recipient.address, 100)
         .unwrap();
-    let first = source.mine_block().unwrap();
+    let first = signed_block(&source, &proposer);
     let mut receiver = Ledger::new();
     receiver.import_wallet(&sender).unwrap();
     receiver.import_wallet(&recipient).unwrap();
+    configure_proposer(&mut receiver, &proposer);
     receiver.apply_consensus_block(first).unwrap();
 
     let spent = receiver.transfer_signed(&recipient, "bob", 50).unwrap();
@@ -139,12 +151,15 @@ fn incoming_funds_can_be_spent_after_block_application() {
 fn multiple_transactions_from_one_owner_finalize_in_nonce_order() {
     let mut source = Ledger::new();
     let owner = Wallet::new("multi-tx-owner");
+    let proposer = Wallet::new("multi-tx-proposer");
     source.import_wallet(&owner).unwrap();
+    configure_proposer(&mut source, &proposer);
     source.transfer_signed(&owner, "bob", 10).unwrap();
     source.transfer_signed(&owner, "charlie", 20).unwrap();
-    let block = source.mine_block().unwrap();
+    let block = signed_block(&source, &proposer);
     let mut receiver = Ledger::new();
     receiver.import_wallet(&owner).unwrap();
+    configure_proposer(&mut receiver, &proposer);
 
     receiver.apply_consensus_block(block).unwrap();
 
@@ -159,14 +174,17 @@ fn independent_wallet_signers_share_global_nonce_order() {
     let mut source = Ledger::new();
     let first = Wallet::new("first-global-nonce");
     let second = Wallet::new("second-global-nonce");
+    let proposer = Wallet::new("global-nonce-proposer");
     source.import_wallet(&first).unwrap();
     source.import_wallet(&second).unwrap();
+    configure_proposer(&mut source, &proposer);
     let first_tx = source.transfer_signed(&first, "bob", 2).unwrap();
     let second_tx = source.transfer_signed(&second, "charlie", 3).unwrap();
-    let block = source.mine_block().unwrap();
+    let block = signed_block(&source, &proposer);
     let mut receiver = Ledger::new();
     receiver.import_wallet(&first).unwrap();
     receiver.import_wallet(&second).unwrap();
+    configure_proposer(&mut receiver, &proposer);
 
     receiver.apply_consensus_block(block).unwrap();
 
@@ -179,9 +197,14 @@ fn independent_wallet_signers_share_global_nonce_order() {
 fn unrelated_empty_block_preserves_pending_signed_transfer() {
     let mut ledger = Ledger::new();
     let owner = Wallet::new("pending-drop-owner");
+    let proposer = Wallet::new("pending-drop-proposer");
     ledger.import_wallet(&owner).unwrap();
+    configure_proposer(&mut ledger, &proposer);
     ledger.transfer_signed(&owner, "bob", 9).unwrap();
-    let empty = empty_block(&Ledger::new());
+    let mut empty_source = Ledger::new();
+    empty_source.import_wallet(&owner).unwrap();
+    configure_proposer(&mut empty_source, &proposer);
+    let empty = signed_block(&empty_source, &proposer);
 
     ledger.apply_consensus_block(empty).unwrap();
 

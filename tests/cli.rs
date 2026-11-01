@@ -181,15 +181,48 @@ fn benchmark_does_not_read_or_modify_persisted_state() {
 #[test]
 fn created_wallet_appears_in_wallet_list() {
     let state = StateFile::new();
-    let created = state.command(&["wallet", "create", "tester"]);
+    let key_path = state.path.with_extension("wallet.json");
+    let key_path_arg = key_path.to_str().unwrap();
+    let created = state.command(&["wallet", "create", "tester", key_path_arg]);
     assert!(created.status.success());
     let created_stdout = String::from_utf8_lossy(&created.stdout);
     let address = created_stdout.split_whitespace().nth(1).unwrap();
+    assert!(key_path.exists());
 
     let listed = state.command(&["wallet", "list"]);
 
     assert!(listed.status.success());
     assert!(String::from_utf8_lossy(&listed.stdout).contains(address));
+
+    let transfer = state.command(&["transfer-signed", key_path_arg, "bob", "1"]);
+    assert!(transfer.status.success());
+    assert!(String::from_utf8_lossy(&transfer.stdout).contains("authenticated"));
+}
+
+#[test]
+fn shielded_wallet_create_writes_private_key_file() {
+    let state = StateFile::new();
+    let key_path = state.path.with_extension("wallet.json");
+    let key_path_arg = key_path.to_str().unwrap();
+
+    let created = state.command(&["shielded", "wallet-create", key_path_arg]);
+    assert!(created.status.success());
+    let address = String::from_utf8_lossy(&created.stdout)
+        .lines()
+        .find_map(|line| line.strip_prefix("address: "))
+        .unwrap()
+        .to_string();
+    assert_eq!(address.len(), 86);
+
+    let loaded = state.command(&["shielded", "address", key_path_arg]);
+    assert!(loaded.status.success());
+    assert_eq!(String::from_utf8_lossy(&loaded.stdout).trim(), address);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(key_path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
 }
 
 #[test]

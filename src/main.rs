@@ -2,6 +2,10 @@ use fs2::FileExt;
 use resonant::consensus::ConsensusEngine;
 use resonant::ledger::{run_benchmark, Ledger};
 use resonant::p2p_consensus::ConsensusP2pNode;
+use resonant::shielded::{
+    create_shielded_deposit_transaction, verify_orchard_transaction, OrchardWallet,
+    shielded_transaction_hash, ShieldedDeposit,
+};
 use resonant::wallet::Wallet;
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
@@ -36,6 +40,9 @@ fn run() -> Result<(), String> {
     }
     if command.as_deref() == Some("p2p") {
         return run_p2p(args);
+    }
+    if command.as_deref() == Some("shielded") {
+        return run_shielded(args);
     }
 
     let _state_lock = if command.as_deref() == Some("benchmark") {
@@ -73,11 +80,19 @@ fn run() -> Result<(), String> {
             }
             Some("create") => {
                 let label = required_arg(&mut args, "label")?;
-                let wallet = ledger.create_wallet(&label);
-                save_ledger(&ledger)?;
-                println!("{} {}", wallet.label, wallet.address);
+                let key_path = PathBuf::from(required_arg(&mut args, "wallet file path")?);
+                let wallet = Wallet::new(&label);
+                ledger.import_wallet(&wallet)?;
+                write_wallet_file(&key_path, &wallet)?;
+                if let Err(error) = save_ledger(&ledger) {
+                    let _ = fs::remove_file(&key_path);
+                    return Err(error);
+                }
+                println!("{} {} {}", wallet.label, wallet.address, key_path.display());
             }
-            _ => return Err("usage: resonant wallet <list|create LABEL>".to_string()),
+            _ => {
+                return Err("usage: resonant wallet <list|create LABEL WALLET_FILE>".to_string())
+            }
         },
         Some("transfer") => {
             let sender = required_arg(&mut args, "sender")?;
@@ -141,6 +156,72 @@ fn run() -> Result<(), String> {
     }
 
     Ok(())
+}
+
+fn run_shielded(args: impl Iterator<Item = String>) -> Result<(), String> {
+    let mut args = args;
+    match args.next().as_deref() {
+        Some("wallet-create") => {
+            let path = PathBuf::from(required_arg(&mut args, "Orchard wallet file path")?);
+            let wallet = OrchardWallet::new();
+            write_orchard_wallet_file(&path, &wallet)?;
+            println!("address: {}\nwallet_file: {}", wallet.address(), path.display());
+            Ok(())
+        }
+        Some("address") => {
+            let path = PathBuf::from(required_arg(&mut args, "Orchard wallet file")?);
+            let wallet = read_orchard_wallet_file(&path)?;
+            println!("{}", wallet.address());
+            Ok(())
+        }
+        Some("verify") => {
+            let path = PathBuf::from(required_arg(&mut args, "Orchard transaction file")?);
+            let bytes = fs::read(&path)
+                .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+            let verified = verify_orchard_transaction(&bytes)?;
+            println!(
+                "value_balance: {}\nnullifiers: {}\nnote_commitments: {}",
+                verified.value_balance(),
+                verified.nullifier_count(),
+                verified.note_commitment_count()
+            );
+            Ok(())
+        }
+        Some("deposit") => {
+            let funder_path = PathBuf::from(required_arg(&mut args, "transparent funder wallet")?);
+            let orchard_address = required_arg(&mut args, "Orchard recipient address")?;
+            let amount = parse_u64(&required_arg(&mut args, "deposit amount")?, "deposit amount")?;
+            let funder = read_wallet_file(&funder_path)?;
+            let _state_lock = lock_state_file()?;
+            let mut ledger = load_ledger()?;
+            let transaction = create_shielded_deposit_transaction(&orchard_address, amount)?;
+            let deposit = ShieldedDeposit::sign(&funder, amount, transaction)?;
+            let transaction_id = deposit.id();
+            ledger.submit_shielded_deposit(deposit)?;
+            save_ledger(&ledger)?;
+            println!("queued shielded deposit {transaction_id}");
+            Ok(())
+        }
+        Some("transfer") => {
+            let wallet_path = PathBuf::from(required_arg(&mut args, "Orchard wallet file")?);
+            let recipient_address = required_arg(&mut args, "Orchard recipient address")?;
+            let amount = parse_u64(&required_arg(&mut args, "transfer amount")?, "transfer amount")?;
+            let wallet = read_orchard_wallet_file(&wallet_path)?;
+            let _state_lock = lock_state_file()?;
+            let mut ledger = load_ledger()?;
+            let transaction =
+                ledger.create_shielded_transfer(&wallet, &recipient_address, amount)?;
+            let transaction_id = shielded_transaction_hash(&transaction);
+            ledger.submit_shielded_transaction(transaction)?;
+            save_ledger(&ledger)?;
+            println!("queued shielded transfer {transaction_id}");
+            Ok(())
+        }
+        _ => Err(
+            "usage: resonant shielded <wallet-create FILE|address FILE|verify TX_FILE|deposit FUNDER_WALLET ORCHARD_ADDRESS AMOUNT|transfer ORCHARD_WALLET ORCHARD_ADDRESS AMOUNT>"
+                .to_string(),
+        ),
+    }
 }
 
 fn run_p2p(mut args: impl Iterator<Item = String>) -> Result<(), String> {
@@ -425,6 +506,37 @@ fn write_wallet_file(path: &std::path::Path, wallet: &Wallet) -> Result<(), Stri
         .map_err(|error| format!("could not securely write {}: {error}", path.display()))
 }
 
+fn read_orchard_wallet_file(path: &std::path::Path) -> Result<OrchardWallet, String> {
+    let contents =
+        fs::read(path).map_err(|error| format!("could not read {}: {error}", path.display()))?;
+    let wallet: OrchardWallet = serde_json::from_slice(&contents)
+        .map_err(|error| format!("could not parse Orchard wallet {}: {error}", path.display()))?;
+    wallet.validate()?;
+    Ok(wallet)
+}
+
+fn write_orchard_wallet_file(
+    path: &std::path::Path,
+    wallet: &OrchardWallet,
+) -> Result<(), String> {
+    wallet.validate()?;
+    let contents = serde_json::to_vec_pretty(wallet)
+        .map_err(|error| format!("could not serialize Orchard wallet: {error}"))?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|error| format!("could not create {}: {error}", path.display()))?;
+    file.write_all(&contents)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| format!("could not securely write {}: {error}", path.display()))
+}
+
 fn parse_socket_addr(value: &str) -> Result<SocketAddr, String> {
     value
         .parse()
@@ -499,7 +611,7 @@ fn print_usage() {
 }
 
 fn usage() -> &'static str {
-    "usage: resonant <status|balance ACCOUNT|stake ACCOUNT AMOUNT|wallet list|wallet create LABEL|transfer SENDER RECIPIENT AMOUNT|transfer-signed WALLET_FILE RECIPIENT AMOUNT|mine|pending|benchmark [TX_COUNT] [BATCH_SIZE]|p2p identity-create KEY_FILE LABEL|p2p validator register ADDRESS PUBLIC_KEY STAKE|p2p node LISTEN_ADDR IDENTITY_FILE [--advertise ADDR] [--trust PUBLIC_KEY]... [--seed ADDR]... [--propose-on-start]>"
+    "usage: resonant <status|balance ACCOUNT|stake ACCOUNT AMOUNT|wallet list|wallet create LABEL WALLET_FILE|transfer SENDER RECIPIENT AMOUNT|transfer-signed WALLET_FILE RECIPIENT AMOUNT|shielded wallet-create FILE|shielded address FILE|shielded verify TX_FILE|shielded deposit FUNDER_WALLET ORCHARD_ADDRESS AMOUNT|shielded transfer ORCHARD_WALLET ORCHARD_ADDRESS AMOUNT|mine|pending|benchmark [TX_COUNT] [BATCH_SIZE]|p2p identity-create KEY_FILE LABEL|p2p validator register ADDRESS PUBLIC_KEY STAKE|p2p node LISTEN_ADDR IDENTITY_FILE [--advertise ADDR] [--trust PUBLIC_KEY]... [--seed ADDR]... [--propose-on-start]>"
 }
 
 fn p2p_usage() -> &'static str {
